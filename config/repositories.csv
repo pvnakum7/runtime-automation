@@ -1,0 +1,5 @@
+Repo_Name,Repo_Link,POC,Email,CC_Email,Token_Name,Base_Branch,POC_GitHub,Deploy_Paths,Enabled
+orders-api,https://github.com/my-org/orders-api.git,Ravi Shah,ravi.shah@company.com,"dev1@company.com, dev2@company.com",,main,ravi-shah,,Y
+billing-functions,https://github.com/my-org/billing-functions.git,Neha Rao,neha.rao@company.com;team-billing@company.com,ravi.shah@company.com,GIT_TOKEN2,,neha-rao,deploy/*.sh;cloudrun.yml,Y
+web-portal,https://github.com/my-org/web-portal.git,Amit Jain,amit.jain@company.com,,,develop,,,Y
+legacy-batch,https://github.com/my-org/legacy-batch.git,Paras,paras@company.com,,,,,,N

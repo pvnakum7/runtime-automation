@@ -1,0 +1,145 @@
+// =============================================================================
+//  Jenkinsfile — Runtime version update (MAJOR (LTS))
+//  Script : runtime-major/major-runtime-update.sh
+//  Input  : config/repositories.xlsx  (or config/repositories.csv)
+//  Clones : repos/<Repo_Name>/
+//  Reports: reports/major/   (per repo: reports/major/repo-reports/<Repo_Name>.txt)
+//  Mail   : Azure Communication Services (acs-email-sender.py) after ALL repos are done
+// =============================================================================
+
+// ---- GitHub tokens: <environment variable> : <Jenkins "Secret text" credential ID> ----
+// GITHUB_TOKEN is the default token. A repo whose Token_Name column says e.g. GIT_TOKEN2 uses that variable instead.
+def GIT_TOKEN_CREDENTIALS = [
+  GITHUB_TOKEN: 'github-pr-bot-token',
+  // GIT_TOKEN2: 'github-token-org2',
+]
+
+// ---- Azure Communication Services e-mail: <environment variable> : <Jenkins "Secret text" credential ID> ----
+def ACS_CREDENTIALS = [
+  ACS_ENDPOINT:   'acs-email-endpoint',     // https://<resource>.<region>.communication.azure.com
+  ACS_ACCESS_KEY: 'acs-email-access-key',   // ACS resource key (Keys blade)
+  ACS_SENDER:     'acs-email-sender',       // DoNotReply@<verified domain>
+]
+
+pipeline {
+  agent { label "${params.AGENT_LABEL ?: 'linux'}" }
+
+  options {
+    timestamps()
+    buildDiscarder(logRotator(numToKeepStr: '30', artifactNumToKeepStr: '15'))
+    timeout(time: 4, unit: 'HOURS')
+    disableConcurrentBuilds()
+  }
+
+  // triggers { cron('H 3 1 * *') }   // uncomment to schedule
+
+  parameters {
+    // ---- general ----
+    string(name: 'AGENT_LABEL',      defaultValue: 'linux', description: 'Linux agent with git, curl, jq, python3 (+openpyxl)')
+    string(name: 'REPO_LIST',        defaultValue: '',      description: 'Empty = config/repositories.xlsx, else config/repositories.csv. Or a path, e.g. config/team-a.csv')
+    string(name: 'REPO_SHEET',       defaultValue: '',      description: 'Excel sheet name (empty = first sheet)')
+    string(name: 'REPOSITORIES',     defaultValue: '',      description: 'Optional filter: comma separated Repo_Name values (empty = all enabled rows)')
+    string(name: 'MAX_PARALLEL',     defaultValue: '8',     description: 'Repositories processed at the same time')
+    booleanParam(name: 'DRY_RUN',    defaultValue: true,    description: 'true = change files + reports only, NO push / PR (start with this)')
+    booleanParam(name: 'CLEAN_REPOS', defaultValue: false,  description: 'Delete repos/<Repo_Name> after each repo is processed')
+    // ---- GitHub ----
+    string(name: 'GITHUB_HOST',      defaultValue: 'github.com', description: 'github.com or your GitHub Enterprise host')
+    string(name: 'PR_LABELS',        defaultValue: 'dependencies,runtime-update', description: 'Labels added to every PR')
+    string(name: 'GIT_USER_NAME',    defaultValue: 'runtime-update-bot', description: 'Commit author name')
+    string(name: 'GIT_USER_EMAIL',   defaultValue: 'runtime-update-bot@users.noreply.github.com', description: 'Commit author e-mail')
+    // ---- update policy ----
+    booleanParam(name: 'ALLOW_PREVIEW_RUNTIMES', defaultValue: false, description: 'GCP: allow Cloud Run Preview runtimes (e.g. nodejs26); switches to gcloud beta run deploy')
+    booleanParam(name: 'VERIFY_IMAGE_TAGS',  defaultValue: true,  description: 'Check new container image tags exist on Docker Hub')
+    booleanParam(name: 'INCLUDE_CI_FILES',   defaultValue: false, description: 'Also scan CI files for image/version keys (gcloud commands there are always scanned)')
+    // ---- GCP ----
+    booleanParam(name: 'ENSURE_AUTOMATIC_UPDATES', defaultValue: true,  description: 'GCP: add --automatic-updates to gcloud run deploy --base-image')
+    booleanParam(name: 'ADD_MISSING_BASE_IMAGE',   defaultValue: true,  description: 'GCP: add --base-image to gcloud run deploy --source commands that have none')
+    booleanParam(name: 'PIN_RUNTIME_PATCH',        defaultValue: false, description: 'GCP (optional): also pin exact version with GOOGLE_RUNTIME_VERSION')
+    string(name: 'GCP_DEFAULT_REGION',   defaultValue: 'asia-south1', description: 'GCP: region used when a gcloud command has no --region')
+    string(name: 'GCP_PROJECT',          defaultValue: '', description: 'GCP: project with Cloud Functions API enabled - only used to READ the Cloud Run runtime list')
+    string(name: 'GCP_CREDENTIAL_ID',    defaultValue: '', description: 'GCP: Jenkins "Secret file" credential with a service-account JSON key (empty = skip)')
+    // ---- e-mail (Azure Communication Services) ----
+    booleanParam(name: 'SEND_EMAIL',      defaultValue: true,  description: 'Send the report e-mail at the end')
+    booleanParam(name: 'EMAIL_TEST_MODE', defaultValue: false, description: 'Print recipients/subject/attachments only - send nothing')
+    choice(name: 'EMAIL_MODE', choices: ['summary', 'per-repo', 'both'], description: 'summary = one mail with all repos | per-repo = each POC gets own report | both')
+    string(name: 'TEAM_EMAIL',  defaultValue: 'devops-team@company.com', description: 'Summary mail To (comma / semicolon separated)')
+    string(name: 'TEAM_CC',     defaultValue: '', description: 'Summary mail CC (optional)')
+    booleanParam(name: 'MAIL_POCS', defaultValue: false, description: 'Summary mail: also To = every repo Email, CC = every repo CC_Email (duplicates removed)')
+  }
+
+  environment {
+    CLOUDSDK_CONFIG = "${env.WORKSPACE}/.gcloud"     // gcloud login stays inside this workspace
+    REPORT_DIR      = "${env.WORKSPACE}/reports/major"
+    REPOS_DIR       = "${env.WORKSPACE}/repos"
+    NO_COLOR        = '1'
+  }
+
+  stages {
+    stage('Checkout automation') {
+      steps { checkout scm }
+    }
+
+    stage('Prerequisites') {
+      steps {
+        sh '''
+          set -e
+          for t in git curl jq awk sort base64 python3; do command -v "$t" >/dev/null || { echo "MISSING TOOL: $t"; exit 1; }; done
+          python3 -c 'import openpyxl' 2>/dev/null || pip3 install --user --quiet openpyxl || echo "WARN: openpyxl unavailable - .xlsx input/report not possible, use config/repositories.csv"
+          command -v gcloud >/dev/null && gcloud --version | head -1 || echo "WARN: gcloud not installed - Cloud Run runtime list taken from endoflife data"
+          ls -l config/
+        '''
+      }
+    }
+
+    stage('GCP login (read-only)') {
+      when { expression { return (params.GCP_CREDENTIAL_ID ?: "").trim() as boolean } }
+      steps {
+        withCredentials([file(credentialsId: params.GCP_CREDENTIAL_ID, variable: 'GCP_SA_KEY')]) {
+          sh '''
+            set -e
+            gcloud auth activate-service-account --key-file="$GCP_SA_KEY" --quiet
+            [ -n "$GCP_PROJECT" ] && gcloud config set project "$GCP_PROJECT" --quiet
+            gcloud functions runtimes list --region="$GCP_DEFAULT_REGION" --format='value(name,stage)' | head -5
+          '''
+        }
+      }
+    }
+
+    stage('Runtime update (MAJOR (LTS))') {
+      steps {
+        script {
+          withCredentials(GIT_TOKEN_CREDENTIALS.collect { name, id -> string(credentialsId: id, variable: name) }) {
+            def rc = sh(returnStatus: true, script: '''
+              [ -z "$GCP_CREDENTIAL_ID" ] && [ -n "$GCP_PROJECT" ] && command -v gcloud >/dev/null && gcloud config set project "$GCP_PROJECT" --quiet || true
+              bash runtime-major/major-runtime-update.sh $REPO_LIST
+            ''')
+            if (rc == 2)      { unstable('Some repositories failed - see TOTAL SUMMARY / reports') }
+            else if (rc != 0) { error("major-runtime-update.sh exited with code ${rc}") }
+          }
+        }
+      }
+    }
+  }
+
+  post {
+    always {
+      archiveArtifacts artifacts: 'reports/major/**', allowEmptyArchive: true, fingerprint: true
+      script {
+        if (!params.SEND_EMAIL) { echo 'SEND_EMAIL=false - no e-mail'; return }
+        if (!fileExists('reports/major/summary.properties')) { echo 'No report data - no e-mail'; return }
+        def mailCmd = 'python3 acs-email-sender.py --report-dir reports/major'
+        if (params.EMAIL_TEST_MODE) {
+          sh mailCmd                                            // dry run: no ACS credentials needed
+        } else {
+          withCredentials(ACS_CREDENTIALS.collect { name, id -> string(credentialsId: id, variable: name) }) {
+            def mrc = sh(returnStatus: true, script: mailCmd)
+            if (mrc != 0) { unstable("ACS e-mail failed (exit ${mrc}) - reports are still in the build artifacts") }
+          }
+        }
+      }
+    }
+    cleanup {
+      sh 'rm -rf .gcloud .work-major'
+    }
+  }
+}

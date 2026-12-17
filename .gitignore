@@ -1,0 +1,5 @@
+# created by every run
+repos/
+reports/
+.work-*/
+.gcloud/
